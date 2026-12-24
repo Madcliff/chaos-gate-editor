@@ -137,7 +137,59 @@ The editor's **Tree layout** panel does steps 2 and 3 for you. Still not tested:
 
 *Confirmed in-game.* A cloned perk with no `CLASS_PERK_<id>_SubTitle` row shows the raw key in the details panel.
 
+### Tree scale
+
+*Verified in files.* Every transform from `AbilityTree_<Class>` up to `ConfigureUnitUI_Flat` has scale 1, apart from `MOUNT_AbilityPlates` (1.06). The groups (`Mounts_*`) also have scale 1. Each perk mount has scale (1.2, 1.2, 1), and the button below it has scale 1. Grid cells are about 0.96 apart. A button's children are `SPT_AbilityUI_Backer`, `Base`, `Select` and `Touch`. The tree root's children are `SPT_AbilityPlate` (the background plate), `UnitButton` (the class button in the centre) and the nine groups. There are no separate line objects between perks. *Not yet known:* whether the plate artwork shows the 7×7 layout.
+
+*Verified in files, not yet tested in-game.* A 0.75 compact `level5` was installed on 2026-12-07. The backup of the previous `level5`, the Codex Librarian expansion, is in `Editor/backups/`. The editor's **Compact skill trees** option sets the scale of every `AbilityTree_<Class>` root (all 20 trees) to `s`, 0.75 by default, in x and y. It then multiplies each `SPT_AbilityPlate` scale by `old / s`, so the plate stays the same size on screen. The root's local position is (0, 0, 0), so the tree shrinks about its centre. A ring one cell outside the grid (x ±3.86, y 3.85 / −3.88 in tree space) then sits inside the area of the old 7×7 grid. Ring cells use the nearest branch group, like other placements. The editor reads the installed scale back from the root transform.
+
+## Combat ability bar
+
+*Verified in files* (code read from `GameAssembly.dll`, not observed in-game). The battle HUD's row of ability buttons belongs to `CombatHUDAbilitiesPanel` (MonoScript 6040 in `globalgamemanagers.assets`). Each button is a `CombatHUDAbilityDisplay` (MonoScript 5720) with `iconSetters`, `myAbility`, `myButton` and `litanyDisplay`.
+
+Relevant serialised fields of `CombatHUDAbilitiesPanel`:
+
+| Field | Object offset | Meaning |
+|---|---|---|
+| `abilityButtonMount` | 0xb0 | Transform at the centre of the row |
+| `spaceBetweenEntries` | 0xb8 | float, horizontal distance between buttons |
+| `abilityEntries` | 0xc0 | list of pre-made `CombatHUDAbilityDisplay` buttons |
+
+`CombatHUDAbilitiesPanel.SetCharacter` (VA 0x1804c1d20, file offset 0x4c0b20) lays out the buttons for the selected unit's `n` abilities:
+
+1. `offset = (n / 2) × space`, minus `space × 0.5` when `n` is even (integer division, constant 0.5 at VA 0x182c46520).
+2. `start = abilityButtonMount.position − (offset, 0, 0)`.
+3. For each entry `i` in `abilityEntries`: if `i < n`, activate it, set its world position to `(start.x + i × space, start.y, start.z)` and call `SetAbility(abilities[i])`. Otherwise, deactivate it.
+
+The bar is a single centred row, and the game never creates buttons. *Inferred:* a unit with more abilities than `abilityEntries` has buttons doesn't show the extras.
+
+*Verified in files.* The panel is in `ChaosGate_Data/resources.assets`, in two prefabs: `CombatUI_Flat` (PathID 338464) and the Khorne-themed `CombatUI_Khorne_Flat` (337111). In both, the path to the panel is `…/BotM/AnimOffset/DoubleAnimOffset/TripleAnimOffset`. Each has 14 `CombatUI_AbilityItem` buttons under `MOUNT_AbilityItems`, with `spaceBetweenEntries = 0.7`. Each knight class gains 6–8 visible active abilities from perks (8 for the Chaplain), on top of its weapon attacks and wargear.
+
+*Verified in files.* Other details of the bar:
+
+- **Panel layout.** Serialised `CombatHUDAbilitiesPanel` data is 556 bytes. After the 32-byte MonoBehaviour header come 16 PPtrs (`hudAnimator` … `tripleStatRoot`), the three cost-display lists, `abilityButtonMount`, `spaceBetweenEntries` and the `abilityEntries` list (at byte 324). Five PPtrs follow (`characterDisplay`, `warpSurgeDisplay`, `confirmStratagemButton`, `confirmStratagemButtonText` and `stratagemDescriptionText`). `currentStratagem` and `dontReselectTarget` aren't serialised.
+- **Buttons.** Each `CombatUI_AbilityItem` is a hierarchy of 88 objects (GameObjects, Transforms, MonoBehaviours, a BoxCollider and a Rigidbody). Every button starts inactive, and `SetCharacter` activates it.
+- **Controller navigation.** The panel's `navigationMap` is a `UIAutoButtonNavigationMap` (MonoScript 2192). After `tolerance`, `defaultButton`, `actionClickButton` and two bools, its `navigationButtons` list (at byte 68) holds each button's Button component (script 1142), followed by `useCycleActions`. *Inferred:* it picks the next button by position (`GetClosestButton`), so buttons in a second row should be reachable with up and down.
+- **Layout code.** `SetCharacter` is the only panel method that reads `abilityButtonMount` or `spaceBetweenEntries`.
+
+### Two-row bar patch
+
+*Verified in files, not yet tested in-game.* The editor's **Two-row combat ability bar** patch was installed on 2026-12-06, along with shared equipment and the skipped prompt. The backups are in `Editor/backups/`. The patch has two parts:
+
+1. **`resources.assets`:** in both prefabs, it clones the first button's 88-object hierarchy 14 times (named `CombatUI_AbilityItem (14)` … `(27)`). Each clone gets new PathIDs above the file's maximum, with internal pointers remapped. Each is added to `MOUNT_AbilityItems.m_Children`, `abilityEntries` and `navigationButtons`, which adds 2,464 objects.
+2. **`GameAssembly.dll`:** the per-button position code at VA `0x1804c20c1`–`0x1804c20e4` (file `0x4c0ec1`) becomes a jump to a 134-byte code cave at VA `0x181838780` (file `0x1837580`). The cave is int3 padding between jump stubs in the main code section. The cave computes `row = i / 14` and `col = i % 14`, plus `rowCount = min(14, n − row × 14)`, then sets:
+   - `x = start.x + ((n − rowCount) / 2 + col) × space`
+   - `y = start.y + row × space × 1.0`
+
+   It then jumps back. With 14 or fewer abilities, this gives the original positions. The row width (14) and the row-spacing factor (1.0) are stored at cave offsets `0x7a` and `0x82`.
+
+`resources.assets` (467 MB, SerializedFile v22, no type trees for MonoBehaviours) is rewritten by appending. The header is 48 bytes, with big-endian `metadata_size` at 20, `file_size` at 24 and `data_offset` at 32. The object table is sorted by PathID, and its 24-byte rows hold `path_id`, a `byte_start` relative to `data_offset`, `byte_size` and the type index. The original data region is kept byte for byte. Edited and new objects go at the end, aligned to 8 bytes, and only the object table grows. A plain UnityPy `save()` reorders every object and changes about 246 MB of the file.
+
+*Not yet known:* whether objects that the `ResourceManager` dependency list doesn't name load correctly when the prefab is instantiated. Unity normally loads objects from the same file on demand through their PPtrs.
+
 ## Code patches
+
+*Verified in files.* The editor builds `GameAssembly.dll` from a list of patch sites, each with its original and patched bytes. It checks the build by hashing the DLL with every known site set back to its original bytes. So any mix of the editor's patches is accepted, and features can be switched on and off independently.
 
 *Verified in files.* The method `KnightState.HandleEquipmentStealing` (token `0x0600b66b`) sits at file offset `0xfdbac0` in `GameAssembly.dll`, and patching it to return immediately allows shared special equipment. The equipment-transfer prompt branch is at `0x56b798`. `editor.py` checks the DLL hash before patching. *Confirmed in-game:* with the patch, the other knight keeps the item. The prompt bypass is untested.
 

@@ -54,7 +54,7 @@ def build(name, launcher, destination, stage):
         staging = Path(directory)
         editor = staging / "Editor"
         editor.mkdir()
-        for file in ("editor.py", "tree_layout.py", "index.html", "README.md", "LICENSE", launcher):
+        for file in ("editor.py", "tree_layout.py", "combat_bar.py", "index.html", "README.md", "LICENSE", launcher):
             shutil.copy2(ROOT / file, editor)
         shutil.copytree(ROOT / "docs", editor / "docs")
         stage(editor)
