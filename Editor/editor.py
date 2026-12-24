@@ -15,6 +15,7 @@ import secrets
 import platform
 import sys
 import shutil
+import threading
 import struct
 import subprocess
 from tempfile import NamedTemporaryFile
@@ -36,15 +37,19 @@ import UnityPy
 # The Windows embeddable runtime does not put the script folder on sys.path.
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
+import combat_bar
 import tree_layout
 
 DEFAULT_GAME_DIR = Path.home() / ".local/share/Steam/steamapps/common/ChaosGate"
 BUNDLE_SUBDIR = Path("ChaosGate_Data/StreamingAssets/bundles")
 SETTINGS = ROOT / "chaos-gate.json"
+# Port of the last default launch, so a second launch finds it when 8765 is taken.
+PORT_FILE = ROOT / ".editor-port"
 OUTPUT = ROOT / "out/data_assets"
 MANIFEST_OUTPUT = ROOT / "out/manifest.dat"
 INSTALL_BACKUPS = ROOT / "backups"
-PATCH_OUTPUT = ROOT / "out/shared-equipment/GameAssembly.dll"
+PATCH_OUTPUT = ROOT / "out/GameAssembly.dll"
+RESOURCES_OUTPUT = ROOT / "out/resources.assets"
 # Steam build 0706ef9. The IL2CPP method table maps KnightState.HandleEquipmentStealing
 # (Assembly-CSharp token 0x0600b66b) to this file offset.
 EQUIPMENT_OFFSET = 0xfdbac0
@@ -54,6 +59,15 @@ PROMPT_OFFSET = 0x56B798
 PROMPT_ORIGINAL = bytes.fromhex("0F 85 3C 01 00 00")
 PROMPT_SKIPPED = bytes.fromhex("90 E9 3C 01 00 00")
 EQUIPMENT_BASE_HASH = "d24a4766b728dbade61381526d5ad263206f57ee3c42fc85574d8d05a1fcd183"
+# Each DLL feature is a list of (file offset, original bytes, patched bytes). The base
+# hash is taken with every site at its original bytes, so features combine freely.
+DLL_FEATURES = {
+    "sharedEquipment": [(EQUIPMENT_OFFSET, b"\x48", b"\xc3")],
+    "skipPrompt": [(PROMPT_OFFSET, PROMPT_ORIGINAL, PROMPT_SKIPPED)],
+    "twoRowBar": list(combat_bar.DLL_SITES),
+}
+# An older build of the shared-equipment patch changed this jump; always undo it.
+LEGACY_SITE = (LEGACY_OFFSET, b"\x74", b"\xeb")
 KINDS = {
     "ClassData", "ClassPerksData", "ActiveAbilityData", "PassiveAbilityData",
     "AutoAbilityData", "AbilityUpgradeData", "WeaponData",
@@ -272,9 +286,12 @@ def plan_outputs(bundle, manifest_path, payload):
     if manifest_path.is_file():
         _, manifest = tree_layout.add_manifest_paths(manifest_path.read_bytes(),
                                                      manifest_additions(bundle, clones))
-    return {"data": len(changes), "manifest": manifest,
-            "scene": [f'{p.get("perk")} → {p.get("class")} / {p.get("group")} at ({p.get("x")}, {p.get("y")})'
-                      for p in placements if isinstance(p, dict)]}
+    scene = [f'{p.get("perk")} → {p.get("class")} / {p.get("group")} at ({p.get("x")}, {p.get("y")})'
+             for p in placements if isinstance(p, dict)]
+    scale = payload.get("treeScale") if isinstance(payload, dict) else None
+    if isinstance(scale, (int, float)) and not isinstance(scale, bool):
+        scene.insert(0, f"Scale every skill tree to {round(scale * 100)}% (background plates keep their size)")
+    return {"data": len(changes), "manifest": manifest, "scene": scene}
 
 
 class Outputs(dict):
@@ -303,12 +320,14 @@ def build_outputs(source, scene_path, payload):
             outputs.added_manifest = added
     elif any(change.get("clone") for change in changes):
         raise ValueError(f"Cloned assets need manifest.dat, which was not found at {manifest_path}")
-    if placements:
+    tree_scale = payload.get("treeScale")
+    if placements or tree_scale is not None:
         if not scene_path:
             raise ValueError("The skill-tree scene was not found in this installation")
         classes = {pid: r["data"]["m_Name"] for pid, r in bundle.records.items() if r["kind"] == "ClassData"}
         scene = tree_layout.TreeScene(scene_path)
-        written = {}
+        written = scene.set_scale(tree_scale) if tree_scale is not None else {}
+        compact = (scene.scale() or 1) < 0.999
         for placement in placements:
             if not isinstance(placement, dict):
                 raise ValueError("Invalid tree placement")
@@ -321,9 +340,12 @@ def build_outputs(source, scene_path, payload):
             x, y = placement.get("x"), placement.get("y")
             if not all(isinstance(v, (int, float)) and not isinstance(v, bool) for v in (x, y)):
                 raise ValueError(f"Invalid position for {perk}")
+            if not compact and max(abs(x), abs(y)) > tree_layout.INNER_LIMIT:
+                raise ValueError(f"{perk} is on the outer ring, which needs compact skill trees")
             written.update(scene.add_node(class_name, perk, placement.get("template"),
                                           placement.get("group"), float(x), float(y)))
-        outputs[scene_path.name] = scene.save(written)
+        if written:
+            outputs[scene_path.name] = scene.save(written)
     return outputs
 
 
@@ -353,10 +375,23 @@ def game_running():
     return False
 
 
+def game_binaries(source):
+    """Return (GameAssembly.dll, resources.assets) paths for the bundles folder of source."""
+    bundles = source.parent
+    if len(bundles.parents) >= 3 and bundles.relative_to(bundles.parents[2]) == BUNDLE_SUBDIR:
+        root = bundles.parents[2]
+        return root / "GameAssembly.dll", root / "ChaosGate_Data/resources.assets"
+    return bundles / "GameAssembly.dll", bundles / "resources.assets"
+
+
 def install_targets(source, scene_path):
     targets = {"data_assets": source, "manifest.dat": source.parent / "manifest.dat"}
     if scene_path:
         targets[scene_path.name] = scene_path
+    assembly, resources = game_binaries(source)
+    for target in (assembly, resources):
+        if target.is_file():
+            targets[target.name] = target
     return targets
 
 
@@ -427,37 +462,52 @@ def show_url(port, open_browser, existing=False):
         webbrowser.open(url)
 
 
-def patch_shared_equipment(assembly, output, skip_prompt=False):
+def assembly_state(assembly):
+    """Return {feature: enabled} for a supported GameAssembly.dll, or raise ValueError."""
     if not assembly.is_file():
         raise ValueError(f"GameAssembly.dll was not found at {assembly}")
-    if assembly.resolve() == output.resolve():
-        raise ValueError("Choose an output folder outside the game installation")
+    sites = [(LEGACY_SITE, None)] + [(site, name) for name, items in DLL_FEATURES.items() for site in items]
     with assembly.open("rb") as source, mmap.mmap(source.fileno(), 0, access=mmap.ACCESS_READ) as data:
-        if len(data) <= EQUIPMENT_OFFSET:
+        if len(data) <= max(offset + len(original) for (offset, original, _), _ in sites):
             raise ValueError("Unsupported GameAssembly.dll build")
-        patches = (
-            (LEGACY_OFFSET, b"\x74", b"\xeb", b"\x74"),
-            (PROMPT_OFFSET, PROMPT_ORIGINAL, PROMPT_SKIPPED,
-             PROMPT_SKIPPED if skip_prompt else PROMPT_ORIGINAL),
-            (EQUIPMENT_OFFSET, b"\x48", b"\xc3", b"\xc3"),
-        )
         digest = sha256()
         start = 0
-        replacements = {}
-        for offset, original, alternate, desired in patches:
+        state = {}
+        for (offset, original, patched), name in sorted(sites, key=lambda item: item[0][0]):
             current = data[offset:offset + len(original)]
-            if current not in (original, alternate):
+            if current not in (original, patched):
                 raise ValueError("Unsupported GameAssembly.dll build")
             digest.update(memoryview(data)[start:offset])
             digest.update(original)
             start = offset + len(original)
-            if current != desired:
-                replacements[offset] = desired
+            if name:
+                enabled = current == patched
+                if state.setdefault(name, enabled) != enabled:
+                    raise ValueError(f"GameAssembly.dll has a partial {name} patch")
         digest.update(memoryview(data)[start:])
-        if digest.hexdigest() != EQUIPMENT_BASE_HASH:
-            raise ValueError("Shared equipment supports the known Steam build 0706ef9.")
-        if not replacements:
-            return f"The selected patch options are already enabled in {assembly}"
+    if digest.hexdigest() != EQUIPMENT_BASE_HASH:
+        raise ValueError("DLL patches support the known Steam build 0706ef9 only.")
+    return state
+
+
+def patch_assembly(assembly, output, features):
+    """Write a copy of GameAssembly.dll with exactly the requested features enabled.
+
+    Returns True when a file was written, False when the DLL already matches.
+    """
+    if assembly.resolve() == output.resolve():
+        raise ValueError("Choose an output folder outside the game installation")
+    assembly_state(assembly)  # refuses unknown builds
+    replacements = {}
+    offset, original, _ = LEGACY_SITE
+    replacements[offset] = original
+    for name, items in DLL_FEATURES.items():
+        for offset, original, patched in items:
+            replacements[offset] = patched if features.get(name) else original
+    with assembly.open("rb") as source, mmap.mmap(source.fileno(), 0, access=mmap.ACCESS_READ) as data:
+        if all(data[o:o + len(b)] == b for o, b in replacements.items()):
+            output.unlink(missing_ok=True)
+            return False
         output.parent.mkdir(parents=True, exist_ok=True)
         with NamedTemporaryFile(dir=output.parent, delete=False) as temporary:
             pending = Path(temporary.name)
@@ -467,8 +517,9 @@ def patch_shared_equipment(assembly, output, skip_prompt=False):
                         block = data[start:start + 8 * 1024 * 1024]
                         for position, opcodes in replacements.items():
                             offset = position - start
-                            if 0 <= offset < len(block):
-                                block = block[:offset] + opcodes + block[offset + len(opcodes):]
+                            if -len(opcodes) < offset < len(block):
+                                lo, hi = max(offset, 0), min(offset + len(opcodes), len(block))
+                                block = block[:lo] + opcodes[lo - offset:hi - offset] + block[hi:]
                         yield block
 
                 for block in chunks():
@@ -481,10 +532,36 @@ def patch_shared_equipment(assembly, output, skip_prompt=False):
                 pending.replace(output)
             finally:
                 pending.unlink(missing_ok=True)
-    return f"Saved verified patched DLL to {output}"
+    if {k: bool(features.get(k)) for k in DLL_FEATURES} != assembly_state(output):
+        raise ValueError("Patched DLL failed verification")
+    return True
 
 
-def serve(source, port, localization, open_browser=False):
+def build_patches(assembly, resources, features):
+    """Build the patched DLL and, for the two-row bar, an expanded resources.assets."""
+    if not isinstance(features, dict) or any(type(features.get(k, False)) is not bool for k in DLL_FEATURES):
+        raise ValueError("Invalid patch settings")
+    if features.get("skipPrompt") and not features.get("sharedEquipment"):
+        raise ValueError("Skipping the transfer prompt needs shared special equipment")
+    lines = []
+    if patch_assembly(assembly, PATCH_OUTPUT, features):
+        lines.append(f"Saved verified GameAssembly.dll to {PATCH_OUTPUT}")
+    else:
+        lines.append("GameAssembly.dll in the game already has these patches.")
+    RESOURCES_OUTPUT.unlink(missing_ok=True)
+    if features.get("twoRowBar"):
+        if not resources.is_file():
+            raise ValueError(f"resources.assets was not found at {resources}")
+        data, summary = combat_bar.expand_resources(resources)
+        if data is not None:
+            write_atomic(RESOURCES_OUTPUT, data)
+            lines.append(f"{summary}\nSaved verified resources.assets to {RESOURCES_OUTPUT}")
+        else:
+            lines.append(summary)
+    return "\n".join(lines)
+
+
+def serve(source, port, localization, open_browser=False, remember=False):
     database = Bundle(source)
     records = database.records
     token = secrets.token_urlsafe()
@@ -503,10 +580,7 @@ def serve(source, port, localization, open_browser=False):
                           "paths": {"game": str(source.parent), "output": str(OUTPUT.parent),
                                     "scene": str(scene_path or ""), "backups": str(INSTALL_BACKUPS)}}).encode()
     localization_json = json.dumps(rows, ensure_ascii=False, indent=2).encode()
-    bundles = source.parent
-    assembly = bundles / "GameAssembly.dll"
-    if len(bundles.parents) >= 3 and bundles.relative_to(bundles.parents[2]) == BUNDLE_SUBDIR:
-        assembly = bundles.parents[2] / "GameAssembly.dll"
+    assembly, resources = game_binaries(source)
 
     class Handler(BaseHTTPRequestHandler):
         def reply(self, code, body, content_type, filename=None):
@@ -533,12 +607,17 @@ def serve(source, port, localization, open_browser=False):
                 self.send_error(404)
 
         def do_POST(self):
-            if self.path not in {"/export", "/apply", "/patch/shared-equipment", "/open-output",
-                                 "/install", "/restore", "/plan"}:
+            if self.path not in {"/export", "/apply", "/patch/state", "/patch/build", "/open-output",
+                                 "/install", "/restore", "/plan", "/quit"}:
                 self.send_error(404)
                 return
             if self.headers.get("X-Editor-Token") != token:
                 self.send_error(403)
+                return
+            if self.path == "/quit":
+                self.reply(200, b"Editor closed", "text/plain; charset=utf-8")
+                # shutdown() waits for serve_forever, which is running this handler.
+                threading.Thread(target=self.server.shutdown).start()
                 return
             try:
                 if self.path == "/open-output":
@@ -564,14 +643,17 @@ def serve(source, port, localization, open_browser=False):
                     action = install_outputs if self.path == "/install" else restore_originals
                     self.reply(200, action(source, scene_path).encode(), "text/plain; charset=utf-8")
                     return
-                if self.path == "/patch/shared-equipment":
+                if self.path == "/patch/state":
+                    state = {"features": assembly_state(assembly)}
+                    if resources.is_file():
+                        state["barSlots"] = min(combat_bar.ResourceFile(resources).slot_counts().values())
+                    self.reply(200, json.dumps(state).encode(), "application/json")
+                    return
+                if self.path == "/patch/build":
                     size = int(self.headers.get("Content-Length", "0"))
-                    if not 0 <= size <= 1024:
+                    if not 0 < size <= 1024:
                         raise ValueError("Invalid patch settings size")
-                    options = json.loads(self.rfile.read(size)) if size else {}
-                    if not isinstance(options, dict) or type(options.get("skipPrompt", False)) is not bool:
-                        raise ValueError("Invalid prompt preference")
-                    message = patch_shared_equipment(assembly, PATCH_OUTPUT, options.get("skipPrompt", False))
+                    message = build_patches(assembly, resources, json.loads(self.rfile.read(size)))
                     self.reply(200, message.encode(), "text/plain; charset=utf-8")
                     return
                 size = int(self.headers.get("Content-Length", "0"))
@@ -600,8 +682,14 @@ def serve(source, port, localization, open_browser=False):
             self.reply(200, archive.getvalue(), "application/zip", "chaos-gate-mod.zip")
 
     with HTTPServer(("127.0.0.1", port), Handler) as server:
+        if remember:
+            write_atomic(PORT_FILE, str(server.server_port).encode())
         show_url(server.server_port, open_browser)
-        server.serve_forever()
+        try:
+            server.serve_forever()
+        finally:
+            if remember:
+                PORT_FILE.unlink(missing_ok=True)
 
 
 def game_files(directory):
@@ -665,6 +753,14 @@ def choose_game_dir(start):
     return Path(result.stdout.strip())
 
 
+def remembered_port():
+    try:
+        port = int(PORT_FILE.read_text())
+    except (OSError, ValueError):
+        return None
+    return port if 0 < port < 65536 else None
+
+
 def running_editor(port):
     connection = HTTPConnection("127.0.0.1", port, timeout=2)
     try:
@@ -706,9 +802,14 @@ if __name__ == "__main__":
     except (OSError, ValueError, KeyError, TypeError) as error:
         parser.error(str(error))
     port = args.port if args.port is not None else 8765
+    remember = args.port is None
     try:
+        previous = remembered_port() if remember else None
+        if previous and running_editor(previous) == str(source):
+            show_url(previous, not args.no_browser, existing=True)
+            parser.exit(0)
         try:
-            serve(source, port, localization, not args.no_browser)
+            serve(source, port, localization, not args.no_browser, remember)
         except OSError as error:
             if error.errno != errno.EADDRINUSE and getattr(error, "winerror", None) != 10048:
                 raise
@@ -716,7 +817,7 @@ if __name__ == "__main__":
             if existing == str(source):
                 show_url(port, not args.no_browser, existing=True)
             elif args.port is None:
-                serve(source, 0, localization, not args.no_browser)
+                serve(source, 0, localization, not args.no_browser, remember)
             else:
                 parser.exit(1, f"Port {port} is in use. Choose a free port or omit --port.\n")
     except KeyboardInterrupt:

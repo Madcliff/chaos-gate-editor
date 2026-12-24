@@ -25,7 +25,7 @@ section { background: #191c23; border: 1px solid #373b46; border-radius: 8px; pa
 .node[aria-current="true"] { border-color: #e6b875; background: #3a3024; }
 #fields { width: 100%; min-height: 320px; height: 43vh; font: 13px ui-monospace, monospace; resize: vertical; }
 #cloneName { min-width: 0; flex: 1; }
-#status { min-height: 1.5em; overflow-wrap: anywhere; white-space: pre-line; }
+#status, #patchStatus { min-height: 1.5em; overflow-wrap: anywhere; white-space: pre-line; }
 .translation { white-space: pre-wrap; overflow-wrap: anywhere; }
 .translation small { display: block; color: #b8c0d1; }
 header a { color: #d9b680; }
@@ -64,6 +64,7 @@ summary { cursor: pointer; margin: 10px 0; }
     <button id="apply" class="primary" disabled>Save to output folder</button>
     <button id="export" disabled>Download bundle</button>
     <button id="install" disabled>Install to game</button>
+    <button id="quit" disabled>Quit editor</button>
   </div>
 </header>
 <details id="pathsPanel">
@@ -81,12 +82,18 @@ summary { cursor: pointer; margin: 10px 0; }
 </details>
 <details id="patches">
   <summary>Patches</summary>
-  <section aria-labelledby="sharedEquipmentTitle">
-    <h2 id="sharedEquipmentTitle">Shared special equipment</h2>
-    <p>Allow multiple knights to equip the same special weapon or armour.</p>
-    <label><input type="checkbox" id="skipEquipmentPrompt" checked> Skip the equipment transfer prompt</label>
-    <button type="button" id="patchEquipment" disabled>Build patched GameAssembly.dll</button>
-    <p id="patchStatus" role="status">The patched copy goes to <code>Editor/out/shared-equipment/</code>.</p>
+  <section aria-labelledby="patchesTitle">
+    <h2 id="patchesTitle">Game code patches</h2>
+    <p>Choose the patches the game should have. Ticked boxes start at what is installed now.</p>
+    <p><label><input type="checkbox" id="patchSharedEquipment"> Shared special equipment</label><br>
+      <small>Multiple knights can equip the same special weapon or armour.</small></p>
+    <p><label><input type="checkbox" id="skipEquipmentPrompt"> Skip the equipment transfer prompt</label><br>
+      <small>Needs shared special equipment.</small></p>
+    <p><label><input type="checkbox" id="patchTwoRowBar"> Two-row combat ability bar</label><br>
+      <small>Up to 28 ability buttons in battle. After 14, buttons wrap into a centred second row above.
+      Also writes a larger <code>resources.assets</code> (about 470 MB).</small></p>
+    <button type="button" id="patchBuild" disabled>Build patched files</button>
+    <p id="patchStatus" role="status">Patched files go to the output folder. Use <b>Install to game</b> to copy them in.</p>
   </section>
 </details>
 <div class="controls">
@@ -104,6 +111,11 @@ summary { cursor: pointer; margin: 10px 0; }
 </div>
 <section id="layout" hidden aria-labelledby="layoutTitle">
   <h2 id="layoutTitle">Tree layout <small id="layoutNote"></small></h2>
+  <p id="compactRow">
+    <label><input type="checkbox" id="compactTrees"> Compact skill trees</label>
+    <label>Scale <input type="number" id="treeScale" min="0.5" max="1" step="0.05" value="0.75" style="width: 5em"></label>
+    <small>Shrinks every class tree so an outer ring of cells fits around it (9×9 instead of 7×7). The background plate keeps its size. Applies to all classes.</small>
+  </p>
   <div id="grid"></div>
   <div id="placeForm" hidden>
     <label>Perk to place <select id="placePerk"></select></label>
@@ -174,7 +186,16 @@ const current = id => {
   const original = records[change?.source || id];
   return change ? {kind: original.kind, data: change.data} : original;
 };
-const pendingCount = () => changes.size + placements.size;
+let installedScale = 1;
+const desiredScale = () => byId('compactTrees').checked ? Number(byId('treeScale').value) : 1;
+const scaleChange = () => Math.abs(desiredScale() - installedScale) > 1e-4 ? desiredScale() : null;
+const compactTrees = () => desiredScale() < 0.999;
+function outputPayload() {
+  const payload = {changes: [...changes.values()], placements: [...placements.values()]};
+  if (scaleChange() !== null) payload.treeScale = scaleChange();
+  return payload;
+}
+const pendingCount = () => changes.size + placements.size + (scaleChange() !== null ? 1 : 0);
 const canSave = () => !exporting && (pendingCount() > 0 || manifestPending > 0);
 function feedback(message = '') {
   status.textContent = message;
@@ -209,7 +230,7 @@ async function refreshPlan() {
   try {
     const response = await fetch('/plan', {
       method: 'POST', headers: {'Content-Type': 'application/json', 'X-Editor-Token': token},
-      body: JSON.stringify({changes: [...changes.values()], placements: [...placements.values()]}),
+      body: JSON.stringify(outputPayload()),
     });
     if (!response.ok) throw Error(await response.text());
     const plan = await response.json();
@@ -219,7 +240,7 @@ async function refreshPlan() {
     pending.replaceChildren(
       pendingList('data_assets', edits, 'No asset changes.'),
       pendingList('manifest.dat entries to add', plan.manifest, 'No new entries. Every asset is already listed.'),
-      pendingList('level5 tree buttons to add', plan.scene, 'No new tree buttons.'));
+      pendingList('level5 skill-tree changes', plan.scene, 'No skill-tree changes.'));
     if (manifestPending && !pendingCount()) {
       const hint = document.createElement('p');
       hint.textContent = 'Some installed assets are missing from manifest.dat. Save to write a fixed copy.';
@@ -251,8 +272,11 @@ function showLayout() {
   const hue = group => (groupIndex.get(group) * 40) % 360;
   const near = (a, b) => Math.abs(a.x - b.x) <= 0.45 && Math.abs(a.y - b.y) <= 0.45;
   const grid = byId('grid');
+  const compact = compactTrees();
+  grid.style.gridTemplateColumns = 'repeat(' + (compact ? 9 : 7) + ', minmax(0, 1fr))';
   grid.replaceChildren();
   for (const cell of tree.cells) {
+    if (cell.ring && !compact) continue;
     const node = tree.nodes.find(n => near(n, cell));
     const pending = placed.find(p => near(p, cell));
     let element;
@@ -312,6 +336,23 @@ function showPlaceForm(tree) {
   form.hidden = false;
   if (!candidates.length) feedback('Every ' + className() + ' perk already has a button. Clone a perk first, then place it.');
 }
+function treeScaleChanged(event) {
+  const input = byId('treeScale');
+  const value = Math.min(1, Math.max(0.5, Number(input.value) || 0.75));
+  if (String(value) !== input.value) input.value = value;
+  const ringPlaced = [...placements.values()].some(p => Math.max(Math.abs(p.x), Math.abs(p.y)) > 3.4);
+  if (!compactTrees() && ringPlaced) {
+    byId('compactTrees').checked = true;
+    if (Number(input.value) >= 1) input.value = 0.75;
+    feedback('Remove the staged outer-ring placements before turning compact trees off.');
+    return;
+  }
+  if (chosenCell?.ring && !compactTrees()) { chosenCell = null; byId('placeForm').hidden = true; }
+  showLayout();
+  feedback(scaleChange() === null ? 'Skill-tree scale matches the installed game.'
+    : 'Staged skill-tree scale ' + Math.round(desiredScale() * 100) + '%. Save to build level5.');
+}
+byId('compactTrees').onchange = byId('treeScale').onchange = treeScaleChanged;
 byId('placeCancel').onclick = () => { chosenCell = null; byId('placeForm').hidden = true; showLayout(); };
 byId('placeStage').onclick = () => {
   const perk = current(byId('placePerk').value).data.id;
@@ -657,7 +698,7 @@ async function exportChanges(saveLocally) {
   try {
     const response = await fetch(saveLocally ? '/apply' : '/export', {
       method: 'POST', headers: {'Content-Type': 'application/json', 'X-Editor-Token': token},
-      body: JSON.stringify({changes: [...changes.values()], placements: [...placements.values()]}),
+      body: JSON.stringify(outputPayload()),
     });
     if (!response.ok) throw Error(await response.text());
     if (saveLocally) {
@@ -693,6 +734,18 @@ byId('install').onclick = () => gameFiles('/install',
   'Close Chaos Gate first. Copy the saved output files into the game? The first install keeps a backup of each original.');
 byId('restore').onclick = () => gameFiles('/restore',
   'Close Chaos Gate first. Restore the game files backed up by the first install?');
+byId('quit').onclick = async () => {
+  const unsaved = pendingCount() > 0 || fields.value !== baseline;
+  if (unsaved && !confirm('Quit the editor? Staged changes are lost. Files already saved to the output folder are kept.')) return;
+  try {
+    const response = await fetch('/quit', {method: 'POST', headers: {'X-Editor-Token': token}});
+    if (!response.ok) throw Error(await response.text());
+    clearTimeout(planTimer);
+    const message = document.createElement('p');
+    message.textContent = 'The editor is closed. You can close this tab.';
+    document.body.replaceChildren(message);
+  } catch (error) { feedback('Could not quit: ' + error.message); }
+};
 byId('openOutput').onclick = async () => {
   try {
     const response = await fetch('/open-output', {method: 'POST', headers: {'X-Editor-Token': token}});
@@ -701,23 +754,50 @@ byId('openOutput').onclick = async () => {
     byId('pathStatus').textContent = error.message;
   }
 };
-const patchEquipment = byId('patchEquipment');
-patchEquipment.onclick = async () => {
+const patchBuild = byId('patchBuild');
+const patchBoxes = {sharedEquipment: 'patchSharedEquipment', skipPrompt: 'skipEquipmentPrompt', twoRowBar: 'patchTwoRowBar'};
+function syncPatchBoxes() {
+  const shared = byId('patchSharedEquipment').checked;
+  byId('skipEquipmentPrompt').disabled = !shared;
+  if (!shared) byId('skipEquipmentPrompt').checked = false;
+}
+byId('patchSharedEquipment').onchange = syncPatchBoxes;
+async function patchRequest(path, body) {
+  const response = await fetch(path, {
+    method: 'POST', headers: {'X-Editor-Token': token, 'Content-Type': 'application/json'},
+    body: body === undefined ? undefined : JSON.stringify(body),
+  });
+  const message = response.headers.get('Content-Type') === 'application/json' ? await response.json() : await response.text();
+  if (!response.ok) throw Error(message);
+  return message;
+}
+async function loadPatchState() {
   const patchStatus = byId('patchStatus');
-  patchEquipment.disabled = true;
-  patchStatus.textContent = 'Checking and patching GameAssembly.dll…';
   try {
-    const response = await fetch('/patch/shared-equipment', {
-      method: 'POST', headers: {'X-Editor-Token': token, 'Content-Type': 'application/json'},
-      body: JSON.stringify({skipPrompt: byId('skipEquipmentPrompt').checked}),
-    });
-    const message = await response.text();
-    if (!response.ok) throw Error(message);
-    patchStatus.textContent = message;
+    const state = await patchRequest('/patch/state');
+    for (const [feature, id] of Object.entries(patchBoxes)) byId(id).checked = Boolean(state.features[feature]);
+    syncPatchBoxes();
+    const installed = Object.entries(patchBoxes).filter(([f]) => state.features[f])
+      .map(([, id]) => byId(id).parentElement.textContent.trim());
+    patchStatus.textContent = 'Installed: ' + (installed.length ? installed.join(', ') : 'no patches')
+      + (state.barSlots ? '. Ability bar slots: ' + state.barSlots + '.' : '.');
+    patchBuild.disabled = false;
+  } catch (error) {
+    patchStatus.textContent = error.message;
+  }
+}
+patchBuild.onclick = async () => {
+  const patchStatus = byId('patchStatus');
+  patchBuild.disabled = true;
+  patchStatus.textContent = 'Checking and patching game files…';
+  try {
+    const features = Object.fromEntries(Object.entries(patchBoxes).map(([f, id]) => [f, byId(id).checked]));
+    patchStatus.textContent = await patchRequest('/patch/build', features);
+    byId('install').disabled = false;
   } catch (error) {
     patchStatus.textContent = error.message;
   } finally {
-    patchEquipment.disabled = false;
+    patchBuild.disabled = false;
   }
 };
 (async () => {
@@ -733,6 +813,9 @@ patchEquipment.onclick = async () => {
     if (!response.ok) throw Error('Could not load the asset catalog (HTTP ' + response.status + ').');
     const catalog = await response.json();
     ({records, token, translations = {}, referenceNames = {}, trees = {}} = catalog);
+    installedScale = Object.values(trees)[0]?.scale ?? 1;
+    byId('compactTrees').checked = installedScale < 0.999;
+    if (installedScale < 0.999) byId('treeScale').value = installedScale;
     if (catalog.paths) {
       byId('gamePath').textContent = catalog.paths.game;
       byId('outputPath').textContent = catalog.paths.output;
@@ -740,7 +823,8 @@ patchEquipment.onclick = async () => {
       byId('backupPath').textContent = catalog.paths.backups;
       byId('openOutput').disabled = byId('restore').disabled = byId('install').disabled = false;
     }
-    patchEquipment.disabled = false;
+    byId('quit').disabled = false;
+    loadPatchState();
     for (const record of Object.values(records)) indexSamples(record.data);
     byId('downloadText').hidden = Object.keys(translations).length === 0;
     const owners = [...new Set(Object.values(records).filter(r => r.kind === 'ClassPerksData').map(ownerId))]

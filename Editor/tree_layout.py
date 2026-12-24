@@ -29,6 +29,14 @@ FIELDS_OFFSET = 32            # after m_GameObject, m_Enabled, m_Script, empty m
 GRID_X = (-2.9, -1.94, -0.98, 0.0, 0.98, 1.94, 2.9)
 GRID_Y = (2.89, 1.93, 1.0, 0.0, -1.0, -1.92, -2.92)
 OCCUPIED_RADIUS = 0.45
+# Compact trees: shrinking the tree root makes room for a ring of cells one step
+# outside the original 7x7 grid. The background plate is scaled back up so it
+# keeps its size.
+RING_X = (-3.86,) + GRID_X + (3.86,)
+RING_Y = (3.85,) + GRID_Y + (-3.88,)
+INNER_LIMIT = 3.4    # cells beyond this need a compact tree
+SCALE_RANGE = (0.5, 1.0)
+PLATE_NAME = "SPT_AbilityPlate"
 IDENTIFIER = re.compile(r"[A-Za-z0-9_]+")
 
 
@@ -141,11 +149,13 @@ class TreeScene:
             raise ValueError(f"Unexpected tree object {name}")
         root = self._transform(root_object)
         displays, _ = parse_tree(raw)
-        groups, nodes = {}, []
+        groups, nodes, plate = {}, [], None
         for child in self._typetree(root)["m_Children"]:
             transform = self._typetree(child["m_PathID"])
             group_object = transform["m_GameObject"]["m_PathID"]
             group_name = self._name(group_object)
+            if group_name == PLATE_NAME:
+                plate = child["m_PathID"]
             if not group_name.startswith("Mounts_"):
                 continue
             quadrant = None
@@ -181,7 +191,13 @@ class TreeScene:
                 if self._name(data["m_GameObject"]["m_PathID"]).startswith("QuadrantSelect"):
                     local = data["m_LocalPosition"]
                     group["selectors"].append((group["x"] + local["x"], group["y"] + local["y"]))
-        return {"class": name[len("AbilityTree_"):], "tree": tree_id, "groups": groups, "nodes": nodes}
+        if plate is None:
+            raise ValueError(f"{name} has no background plate")
+        scale = self._typetree(root)["m_LocalScale"]
+        if abs(scale["x"] - scale["y"]) > 1e-4:
+            raise ValueError(f"{name} has an uneven scale")
+        return {"class": name[len("AbilityTree_"):], "tree": tree_id, "root": root, "plate": plate,
+                "scale": round(scale["x"], 4), "groups": groups, "nodes": nodes}
 
     def summary(self):
         """Describe each class tree for the editor UI, using its first instance."""
@@ -193,13 +209,15 @@ class TreeScene:
             blocked = [(n["x"], n["y"]) for n in first["nodes"]]
             blocked += [s for g in first["groups"].values() for s in g["selectors"]]
             cells = []
-            for y in GRID_Y:
-                for x in GRID_X:
+            for y in RING_Y:
+                for x in RING_X:
                     taken = any(abs(x - bx) <= OCCUPIED_RADIUS and abs(y - by) <= OCCUPIED_RADIUS for bx, by in blocked)
-                    cells.append({"x": x, "y": y, "free": not taken, "group": self.nearest_group(first, x, y)})
+                    cells.append({"x": x, "y": y, "free": not taken, "group": self.nearest_group(first, x, y),
+                                  "ring": max(abs(x), abs(y)) > INNER_LIMIT})
             result[name] = {
                 "instances": len(instances),
-                "consistent": consistent,
+                "consistent": consistent and len({i["scale"] for i in instances}) == 1,
+                "scale": first["scale"],
                 "groups": [{k: g[k] for k in ("name", "title", "x", "y")} for g in first["groups"].values()],
                 "nodes": [{k: n[k] for k in ("perk", "group", "x", "y")} for n in first["nodes"]],
                 "cells": cells,
@@ -212,6 +230,33 @@ class TreeScene:
                                                           abs(g["x"] - x) + abs(g["y"] - y)))["name"]
 
     # ----- editing -------------------------------------------------------
+
+    def scale(self):
+        """The shared scale of every tree, or None when they differ."""
+        scales = {t["scale"] for instances in self.trees.values() for t in instances}
+        return scales.pop() if len(scales) == 1 else None
+
+    def set_scale(self, scale):
+        """Scale every class tree about its centre, keeping each background plate's size."""
+        low, high = SCALE_RANGE
+        if not isinstance(scale, (int, float)) or isinstance(scale, bool) or not low <= scale <= high:
+            raise ValueError(f"Tree scale must be between {low} and {high}")
+        scale = round(float(scale), 4)
+        written = {}
+        for instances in self.trees.values():
+            for tree in instances:
+                if abs(tree["scale"] - scale) < 1e-4:
+                    continue
+                factor = tree["scale"] / scale
+                root = self._typetree(tree["root"])
+                root["m_LocalScale"]["x"] = root["m_LocalScale"]["y"] = scale
+                written[tree["root"]] = self._save_typetree(tree["root"], root)
+                plate = self._typetree(tree["plate"])
+                plate["m_LocalScale"]["x"] *= factor
+                plate["m_LocalScale"]["y"] *= factor
+                written[tree["plate"]] = self._save_typetree(tree["plate"], plate)
+                tree["scale"] = scale
+        return written
 
     def _collect(self, transform, ids):
         data = self._typetree(transform)

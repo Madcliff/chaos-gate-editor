@@ -9,11 +9,13 @@ Download the archive for your system from [GitHub Releases](https://github.com/M
 | Platform | Archive | Start the editor |
 |---|---|---|
 | Windows x64 | `windows-x64-standalone.zip` | Double-click `Editor/Start-Editor.cmd`. |
-| Linux x86-64 | `linux-x86_64-standalone.zip` | Run `sh Editor/start-editor.sh` from the extracted folder. |
+| Linux x86-64 | `linux-x86_64-standalone.zip` | Run `sh Editor/start-editor.sh --add-to-menu` once, then click **Chaos Gate Asset Editor** in your application menu. |
 
 The standalone ZIPs include Python, UnityPy, and their required packages. You need the installed game and a browser. The older v0.1.0 Linux ZIP uses system CPython 3.14.
 
-Keep the launcher window open while editing. Open the printed loopback URL if your browser does not open automatically. For a custom Steam library, choose the ChaosGate folder in the dialog, or launch with `--game-dir "path to ChaosGate" --save-settings`. Add `--browse` to pick a different folder. The **Paths** section shows the active game and output folders.
+On Linux, the menu entry starts the editor without a terminal and opens it in your browser. Clicking it again reopens the running editor. Choose **Quit editor** in the page when you're done, because closing the tab leaves it running. If it can't start, a dialog shows the error, and the log is at `~/.local/state/chaos-gate-editor.log`. Run `--add-to-menu` again if you move the folder, or `--remove-from-menu` to delete the entry. You can still run `sh Editor/start-editor.sh` in a terminal.
+
+If you started the editor in a terminal or with the Windows launcher, keep that window open while editing. Open the printed loopback URL if your browser does not open automatically. For a custom Steam library, choose the ChaosGate folder in the dialog, or launch with `--game-dir "path to ChaosGate" --save-settings`. Add `--browse` to pick a different folder. The **Paths** section shows the active game and output folders.
 
 ```bat
 Editor\Start-Editor.cmd --game-dir "D:\SteamLibrary\steamapps\common\ChaosGate" --save-settings
@@ -51,27 +53,36 @@ Each knight tree has a 7×7 grid of button positions, and 36 of them are used. T
 
 Only knight classes have tree grids. The class's default perk is granted automatically and never gets a button. Added perks show in the tree and their branch panel. Unlocking them and keeping them after a reload haven't been confirmed in-game yet, so test on a spare campaign save.
 
+### Compact skill trees
+
+Tick **Compact skill trees** in **Tree layout** to make room for more perks. Every class tree is shrunk (75% by default), and a ring of cells opens around the old grid, making it 9×9. This adds 32 places per class, for up to 80 perks. The tree's background plate keeps its size. The setting applies to all classes and is saved in `level5`. You can combine it with placements, and ring cells can only be used while it's on. Smaller trees also mean smaller perk names, so try a larger scale such as 0.8 if the text is hard to read. Compact trees haven't been tested in-game yet.
+
 ### Install and undo
 
-Close the game, then choose **Install to game**. It copies each saved file (`data_assets`, `manifest.dat`, `level5`) into the game. The first time each file is installed, its current version is kept in `Editor/backups/`. To undo, close the game and choose **Paths → Restore originals**. Restart the editor after installing or restoring so it reads the installed files.
+Close the game, then choose **Install to game**. It copies each saved file (`data_assets`, `manifest.dat`, `level5`, and any patched `GameAssembly.dll` or `resources.assets`) into the game. The first time each file is installed, its current version is kept in `Editor/backups/`. To undo, close the game and choose **Paths → Restore originals**. Restart the editor after installing or restoring so it reads the installed files.
 
 To install by hand instead, back up and replace `ChaosGate_Data/StreamingAssets/bundles/data_assets`, `ChaosGate_Data/StreamingAssets/bundles/manifest.dat`, and `ChaosGate_Data/level5` with the files from `Editor/out/`. Steam's **Verify integrity of game files** also restores the originals, along with any patched DLL.
 
-## Share special weapons and armour
+## Game code patches
 
-1. Open **Patches** and leave **Skip the equipment transfer prompt** checked if you want direct assignment. Clear it to keep the confirmation.
-2. Click **Build patched GameAssembly.dll**. The editor verifies the known Steam build `0706ef9` and writes `Editor/out/shared-equipment/GameAssembly.dll`.
-3. Close the game and back up its original `GameAssembly.dll` from the ChaosGate installation root. Copy the generated DLL to that location.
-4. Relaunch and equip the same eligible special item on two knights. Confirm both keep it.
+**Patches** builds a copy of `GameAssembly.dll` with exactly the ticked patches. When the panel opens, the boxes show what the installed game already has, so you can add or remove one patch and keep the others.
 
-To undo the patch, close the game and restore the original DLL. Steam verification or an update can also replace the patched DLL. The transfer patch was observed to preserve the other knight's weapon. The prompt bypass was verified in the generated DLL and still needs in-game confirmation.
+- **Shared special equipment.** Multiple knights can equip the same special weapon or armour. *Confirmed in-game.*
+- **Skip the equipment transfer prompt.** Assigns the item without the confirmation. Needs shared equipment. Not yet confirmed in-game.
+- **Two-row combat ability bar.** The battle bar has room for 14 ability buttons. This patch adds 14 more buttons to both battle HUDs in `resources.assets`, and changes the layout code so buttons after the 14th wrap into a centred row above. Units with 14 or fewer abilities look the same as before. Not yet confirmed in-game.
+
+1. Open **Patches**, tick the patches you want, and click **Build patched files**. The editor checks for Steam build `0706ef9` and writes `Editor/out/GameAssembly.dll`, plus `Editor/out/resources.assets` (about 470 MB) for the two-row bar.
+2. Close the game and choose **Install to game**. The first install keeps a backup of each original in `Editor/backups/`.
+3. To test the two-row bar, select a knight with more than 14 abilities in battle. Check that the second row doesn't cover other HUD elements and that a controller can move between rows.
+
+To undo, close the game and choose **Paths → Restore originals**, or build again with the patch unticked and install. Removing only the DLL patch leaves the extra buttons unused unless a unit has more than 14 abilities. Steam's **Verify integrity of game files** or a game update also replaces the patched files.
 
 ## Troubleshooting
 
 - **Blank editor or missing assets.** Start through the launcher and open the printed HTTP address. Opening `index.html` directly cannot load the local catalog.
 - **Game folder rejected.** Choose the folder containing `ChaosGate_Data`, or point directly to its `StreamingAssets/bundles` folder. Check that `data_assets` and `localization/english` are present.
 - **Browser address changed.** If another program uses port 8765, the editor picks an available port. Use the address printed in the launcher window.
-- **Unsupported DLL build.** The patch generator expects build `0706ef9` with the known DLL contents. Asset editing uses the installed bundles independently of DLL patch generation.
+- **Unsupported DLL build.** The patch generator expects build `0706ef9` with the known DLL contents, either unpatched or with patches from this editor. Asset editing uses the installed bundles independently of DLL patch generation.
 - **A staged edit disappeared.** Save or download the bundle before closing or refreshing the tab.
 - **A cloned asset doesn't load in-game.** Check that `manifest.dat` was installed along with `data_assets`. `Player.log` reports `no asset path info found` for missing entries.
 - **Tree layout is missing.** The panel needs `ChaosGate_Data/level5` from build `0706ef9`. **Paths** shows the scene the editor found, or the reason it couldn't read one.
