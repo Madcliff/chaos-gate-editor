@@ -5,7 +5,7 @@ from copy import copy, deepcopy
 import errno
 from hashlib import sha256
 from http.client import HTTPConnection, HTTPException
-from http.server import BaseHTTPRequestHandler, HTTPServer
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import mmap
 import os
@@ -16,6 +16,7 @@ import platform
 import sys
 import shutil
 import threading
+import time
 import struct
 import subprocess
 from tempfile import NamedTemporaryFile
@@ -66,12 +67,39 @@ DLL_FEATURES = {
     "skipPrompt": [(PROMPT_OFFSET, PROMPT_ORIGINAL, PROMPT_SKIPPED)],
     "twoRowBar": list(combat_bar.DLL_SITES),
 }
+# Perk points per level. TroopState.GetNumAbilityPointsToGain (VA 0x180e3de30) asks a
+# virtual method for the points of each level. That method returns 2 and shares its
+# code with 83 others, so the call is replaced instead (VA 0x180e3dec0):
+#   mov rdx, [rsi] / lea ebp, [r15 + rbx]     as before
+#   lea rax, [TroopState.get_AbilityPointsToDisplayPerLevel]
+#   cmp [rdx + 0x388], rax                    assassins override this method
+#   mov eax, POINTS / je done
+#   mov eax, 2 / sub eax, r13d                assassins keep 2, or 1 for display
+# Knights and Dreadnoughts get POINTS. Assassins must keep the original numbers,
+# because their skill screen works out the level from the perks they own.
+PERK_POINTS_OFFSET = 0xE3CCC0
+PERK_POINTS_ORIGINAL = bytes.fromhex(
+    "488b16" "418d2c1f" "488bce" "4584ed" "7410" "488b8288030000" "488b9290030000" "eb0e"
+    "488b8278030000" "488b9280030000" "ffd0")
+PERK_POINTS_DEFAULT = 2
+PERK_POINTS_RANGE = range(1, 11)
+
+
+def perk_points_code(points):
+    code = (bytes.fromhex("488b16" "418d2c1f" "488d05e21f0000" "48398288030000")
+            + b"\xb8" + struct.pack("<I", points) + bytes.fromhex("7408" "b802000000" "4429e8"))
+    return code + b"\x90" * (len(PERK_POINTS_ORIGINAL) - len(code))
+
+
 # An older build of the shared-equipment patch changed this jump; always undo it.
 LEGACY_SITE = (LEGACY_OFFSET, b"\x74", b"\xeb")
 KINDS = {
     "ClassData", "ClassPerksData", "ActiveAbilityData", "PassiveAbilityData",
-    "AutoAbilityData", "AbilityUpgradeData", "WeaponData",
+    "AutoAbilityData", "AbilityUpgradeData", "WeaponData", "KnightData", "ConstantsTable",
 }
+# One asset per class, or a single table: copies would never be read.
+MAX_LEVEL = 20  # The game has no limit of its own; its own story characters already use levels 20 and 66
+UNCLONABLE = {"ClassData", "ConstantsTable"}
 UNITY_FIELDS = {"m_GameObject", "m_Enabled", "m_Script"}
 IDENTIFIER = re.compile(r"[A-Za-z0-9_]+")
 ABILITY_KINDS = {"ActiveAbilityData", "PassiveAbilityData", "AutoAbilityData"}
@@ -92,6 +120,22 @@ def path_ids(value, encode):
             result["m_PathID"] = str(number) if encode else number
         return result
     return value
+
+
+def same_values(wanted, stored):
+    """Compare field values, allowing for floats being stored in 32 bits."""
+    if isinstance(wanted, dict) and isinstance(stored, dict):
+        return wanted.keys() == stored.keys() and all(same_values(v, stored[k]) for k, v in wanted.items())
+    if isinstance(wanted, (list, tuple)) and isinstance(stored, (list, tuple)):
+        return len(wanted) == len(stored) and all(map(same_values, wanted, stored))
+    if wanted == stored:
+        return True
+    if isinstance(wanted, float) and isinstance(stored, float):
+        try:
+            return struct.unpack("<f", struct.pack("<f", wanted))[0] == stored
+        except OverflowError:
+            return False
+    return False
 
 
 class Bundle:
@@ -119,7 +163,7 @@ class Bundle:
         catalog = dict(self.records)
         for change in changes:
             kind = self.records[change["source"]]["kind"]
-            key = ("clone", kind, change["data"]["id"]) if change["clone"] else change["source"]
+            key = ("clone", kind, change["data"]["m_Name"]) if change["clone"] else change["source"]
             catalog[key] = {"kind": kind, "data": change["data"]}
         perks = {}
         abilities, upgrades = set(), set()
@@ -161,6 +205,38 @@ class Bundle:
                         seen.add(key)
                         pending.extend(item["key"] for item in perks[key]["prerequisites"])
 
+    def validate_levels(self, changes):
+        """Check edited and new KnightLevels assets. The game loads <Class>_<level> one level at a time."""
+        levels = {r["data"]["m_Name"]: r["data"] for r in self.records.values() if r["kind"] == "KnightData"}
+        touched = []
+        for change in changes:
+            if self.records[change["source"]]["kind"] != "KnightData":
+                continue
+            data, before = change["data"], self.records[change["source"]]["data"]
+            if data["Class"] != before["Class"] or (not change["clone"] and data["level"] != before["level"]):
+                raise ValueError(f'{data["m_Name"]} must keep its class and level')
+            levels[data["m_Name"]] = data
+            touched.append((change["clone"], data))
+        for clone, data in touched:
+            name, level = data["m_Name"], data["level"]
+            if type(level) is not int:
+                raise ValueError(f"{name} needs a whole number as its level")
+            if clone:
+                owner = self.records.get(data["Class"]["m_PathID"])
+                class_name = owner["data"]["m_Name"] if owner else ""
+                if name != f"{class_name}_{level}":
+                    raise ValueError(f"{name} must be named after its class and level: {class_name}_{level}")
+                if class_name.endswith("Assassin"):
+                    raise ValueError("Assassins can't go past level 9: their skill screen has nine level slots")
+                if level > MAX_LEVEL:
+                    raise ValueError(f"{name} is past level {MAX_LEVEL}, the highest level the editor adds")
+                if f"{class_name}_{level - 1}" not in levels:
+                    raise ValueError(f"{name} needs {class_name}_{level - 1} to exist first")
+            prefix = name.rsplit("_", 1)[0]
+            lower, higher = levels.get(f"{prefix}_{level - 1}"), levels.get(f"{prefix}_{level + 1}")
+            if (lower and lower["xp"] >= data["xp"]) or (higher and higher["xp"] <= data["xp"]):
+                raise ValueError(f"{name} needs more XP than the level below it and less than the level above it")
+
     def export(self, changes):
         if not isinstance(changes, list):
             raise ValueError("Expected a list of changes")
@@ -186,8 +262,8 @@ class Bundle:
             reader = self.objects[int(source)]
             full = reader.read_typetree()
             if clone:
-                name = fields.get("id")
-                if original["kind"] == "ClassData" or not isinstance(name, str) or not IDENTIFIER.fullmatch(name):
+                name = fields.get("id", fields["m_Name"])
+                if original["kind"] in UNCLONABLE or not isinstance(name, str) or not IDENTIFIER.fullmatch(name):
                     raise ValueError("Clones require an ID containing only letters, digits and underscores")
                 identity = (original["kind"], name.casefold())
                 if identity in names or fields["m_Name"] != name:
@@ -227,6 +303,7 @@ class Bundle:
             expected[reader.path_id] = full
 
         self.validate_perks(changes)
+        self.validate_levels(changes)
         self.final_perks = {}
         for record in self.records.values():
             if record["kind"] == "ClassPerksData":
@@ -243,7 +320,7 @@ class Bundle:
         if index_check.read_typetree() != index:
             raise ValueError("Bundle index failed round-trip verification")
         for pid, data in expected.items():
-            if index_check.assets_file.objects[pid].read_typetree() != data:
+            if not same_values(data, index_check.assets_file.objects[pid].read_typetree()):
                 raise ValueError(f"Asset {pid} failed round-trip verification")
         return bundle
 
@@ -279,9 +356,9 @@ def plan_outputs(bundle, manifest_path, payload):
     placements = payload.get("placements", []) if isinstance(payload, dict) else []
     if not isinstance(changes, list) or not isinstance(placements, list):
         raise ValueError("Expected staged changes and tree placements")
-    clones = [(c["source"], c["data"]["id"]) for c in changes
+    clones = [(c["source"], c["data"]["m_Name"]) for c in changes
               if isinstance(c, dict) and c.get("clone") and isinstance(c.get("data"), dict)
-              and isinstance(c["data"].get("id"), str)]
+              and isinstance(c["data"].get("m_Name"), str)]
     manifest = []
     if manifest_path.is_file():
         _, manifest = tree_layout.add_manifest_paths(manifest_path.read_bytes(),
@@ -395,6 +472,28 @@ def install_targets(source, scene_path):
     return targets
 
 
+def pending_install(source, scene_path):
+    """List the saved outputs that differ from the game, with the time each was saved."""
+    pending = []
+    for filename, target in install_targets(source, scene_path).items():
+        output = OUTPUT.parent / filename
+        if output.is_file() and (not target.is_file() or target.read_bytes() != output.read_bytes()):
+            saved = time.strftime("%Y-%m-%d %H:%M", time.localtime(output.stat().st_mtime))
+            pending.append(f"{filename} (saved {saved})")
+    return pending
+
+
+def back_up(target, backup):
+    """Keep one copy of the original. It only gets its final name once it is complete."""
+    backup.parent.mkdir(parents=True, exist_ok=True)
+    partial = backup.with_name(backup.name + ".part")
+    try:
+        shutil.copy2(target, partial)
+        partial.replace(backup)
+    finally:
+        partial.unlink(missing_ok=True)
+
+
 def install_outputs(source, scene_path):
     """Copy saved outputs into the game, backing up each original once."""
     if game_running():
@@ -407,14 +506,13 @@ def install_outputs(source, scene_path):
             continue
         backup = INSTALL_BACKUPS / filename
         if not backup.exists():
-            backup.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(target, backup)
+            back_up(target, backup)
         if target.read_bytes() != output.read_bytes():
             write_atomic(target, output.read_bytes())
             installed.append(filename)
     if not installed:
         return "The game already matches the saved output. Save to output folder first."
-    return f"Installed {', '.join(installed)}. Originals are kept in {INSTALL_BACKUPS}. Restart the editor to edit the installed files."
+    return f"Installed {', '.join(installed)}. Originals are kept in {INSTALL_BACKUPS}. Reload this page to edit the installed files."
 
 
 def restore_originals(source, scene_path):
@@ -428,7 +526,7 @@ def restore_originals(source, scene_path):
             restored.append(filename)
     if not restored:
         return "No backups differ from the installed files."
-    return f"Restored {', '.join(restored)} from {INSTALL_BACKUPS}. Restart the editor to reload them."
+    return f"Restored {', '.join(restored)} from {INSTALL_BACKUPS}. Reload this page to see them."
 
 
 def read_localization(source):
@@ -463,10 +561,14 @@ def show_url(port, open_browser, existing=False):
 
 
 def assembly_state(assembly):
-    """Return {feature: enabled} for a supported GameAssembly.dll, or raise ValueError."""
+    """Return the patches in a supported GameAssembly.dll, or raise ValueError.
+
+    Every feature is True or False, apart from perkPoints, which is the number per level.
+    """
     if not assembly.is_file():
         raise ValueError(f"GameAssembly.dll was not found at {assembly}")
-    sites = [(LEGACY_SITE, None)] + [(site, name) for name, items in DLL_FEATURES.items() for site in items]
+    perk_site = (PERK_POINTS_OFFSET, PERK_POINTS_ORIGINAL, None)
+    sites = [(LEGACY_SITE, None), (perk_site, "perkPoints")] + [(site, name) for name, items in DLL_FEATURES.items() for site in items]
     with assembly.open("rb") as source, mmap.mmap(source.fileno(), 0, access=mmap.ACCESS_READ) as data:
         if len(data) <= max(offset + len(original) for (offset, original, _), _ in sites):
             raise ValueError("Unsupported GameAssembly.dll build")
@@ -475,12 +577,16 @@ def assembly_state(assembly):
         state = {}
         for (offset, original, patched), name in sorted(sites, key=lambda item: item[0][0]):
             current = data[offset:offset + len(original)]
+            if name == "perkPoints":
+                state[name] = next((n for n in PERK_POINTS_RANGE if perk_points_code(n) == current),
+                                   PERK_POINTS_DEFAULT)
+                patched = perk_points_code(state[name])
             if current not in (original, patched):
                 raise ValueError("Unsupported GameAssembly.dll build")
             digest.update(memoryview(data)[start:offset])
             digest.update(original)
             start = offset + len(original)
-            if name:
+            if name and name != "perkPoints":
                 enabled = current == patched
                 if state.setdefault(name, enabled) != enabled:
                     raise ValueError(f"GameAssembly.dll has a partial {name} patch")
@@ -504,6 +610,9 @@ def patch_assembly(assembly, output, features):
     for name, items in DLL_FEATURES.items():
         for offset, original, patched in items:
             replacements[offset] = patched if features.get(name) else original
+    points = features.get("perkPoints", PERK_POINTS_DEFAULT)
+    replacements[PERK_POINTS_OFFSET] = (PERK_POINTS_ORIGINAL if points == PERK_POINTS_DEFAULT
+                                        else perk_points_code(points))
     with assembly.open("rb") as source, mmap.mmap(source.fileno(), 0, access=mmap.ACCESS_READ) as data:
         if all(data[o:o + len(b)] == b for o, b in replacements.items()):
             output.unlink(missing_ok=True)
@@ -532,7 +641,7 @@ def patch_assembly(assembly, output, features):
                 pending.replace(output)
             finally:
                 pending.unlink(missing_ok=True)
-    if {k: bool(features.get(k)) for k in DLL_FEATURES} != assembly_state(output):
+    if {**{k: bool(features.get(k)) for k in DLL_FEATURES}, "perkPoints": points} != assembly_state(output):
         raise ValueError("Patched DLL failed verification")
     return True
 
@@ -541,6 +650,9 @@ def build_patches(assembly, resources, features):
     """Build the patched DLL and, for the two-row bar, an expanded resources.assets."""
     if not isinstance(features, dict) or any(type(features.get(k, False)) is not bool for k in DLL_FEATURES):
         raise ValueError("Invalid patch settings")
+    points = features.get("perkPoints", PERK_POINTS_DEFAULT)
+    if type(points) is not int or points not in PERK_POINTS_RANGE:
+        raise ValueError(f"Perk points per level must be a whole number from {PERK_POINTS_RANGE[0]} to {PERK_POINTS_RANGE[-1]}")
     if features.get("skipPrompt") and not features.get("sharedEquipment"):
         raise ValueError("Skipping the transfer prompt needs shared special equipment")
     lines = []
@@ -561,26 +673,51 @@ def build_patches(assembly, resources, features):
     return "\n".join(lines)
 
 
+class GameData:
+    """The installed game as the editor shows it. Read again when the files change."""
+
+    def __init__(self, source, localization):
+        self.source = source
+        self.token = secrets.token_urlsafe()
+        self.rows = read_localization(localization)
+        self.localization_json = json.dumps(self.rows, ensure_ascii=False, indent=2).encode()
+        data_dir = source.parent.parent.parent
+        in_game = source.parent.name == "bundles" and data_dir.is_dir()
+        self.found_scene = tree_layout.find_scene(data_dir) if in_game else None
+        self.load()
+
+    def stamp(self):
+        files = [path.stat() for path in (self.source, self.found_scene) if path]
+        return [(info.st_mtime_ns, info.st_size) for info in files]
+
+    def load(self):
+        stamp = self.stamp()
+        self.database = Bundle(self.source)
+        self.scene_path, trees, tree_error = self.found_scene, {}, ""
+        try:
+            trees = tree_layout.TreeScene(self.scene_path).summary() if self.scene_path else {}
+        except (ValueError, KeyError, struct.error) as error:
+            self.scene_path, tree_error = None, f"Skill-tree layout unavailable: {error}"
+        self.catalog = json.dumps({
+            "records": self.database.records, "token": self.token,
+            "translations": {row["id"]: row["translation"] for row in self.rows},
+            "referenceNames": self.database.reference_names, "trees": trees, "treeError": tree_error,
+            "paths": {"game": str(self.source.parent), "output": str(OUTPUT.parent),
+                      "scene": str(self.scene_path or ""), "backups": str(INSTALL_BACKUPS)}}).encode()
+        self.loaded = stamp
+
+    def current_catalog(self):
+        if self.stamp() != self.loaded:
+            self.load()
+        return self.catalog
+
+
 def serve(source, port, localization, open_browser=False, remember=False):
-    database = Bundle(source)
-    records = database.records
-    token = secrets.token_urlsafe()
-    rows = read_localization(localization)
-    translations = {row["id"]: row["translation"] for row in rows}
-    scene_path, trees, tree_error = None, {}, ""
-    data_dir = source.parent.parent.parent
-    if (source.parent.parent / "bundles") == source.parent and data_dir.is_dir():
-        scene_path = tree_layout.find_scene(data_dir)
-    try:
-        trees = tree_layout.TreeScene(scene_path).summary() if scene_path else {}
-    except (ValueError, KeyError, struct.error) as error:
-        scene_path, tree_error = None, f"Skill-tree layout unavailable: {error}"
-    catalog = json.dumps({"records": records, "token": token, "translations": translations,
-                          "referenceNames": database.reference_names, "trees": trees, "treeError": tree_error,
-                          "paths": {"game": str(source.parent), "output": str(OUTPUT.parent),
-                                    "scene": str(scene_path or ""), "backups": str(INSTALL_BACKUPS)}}).encode()
-    localization_json = json.dumps(rows, ensure_ascii=False, indent=2).encode()
+    game = GameData(source, localization)
+    token = game.token
     assembly, resources = game_binaries(source)
+    # Browsers hold spare connections open, so each one gets a thread. Work on files stays one at a time.
+    working = threading.Lock()
 
     class Handler(BaseHTTPRequestHandler):
         def reply(self, code, body, content_type, filename=None):
@@ -600,15 +737,21 @@ def serve(source, port, localization, open_browser=False, remember=False):
                 health = {"editor": "chaos-gate", "source": str(source)}
                 self.reply(200, json.dumps(health).encode(), "application/json")
             elif self.path == "/catalog":
+                try:
+                    with working:
+                        catalog = game.current_catalog()
+                except Exception as exc:
+                    self.reply(500, f"Could not read the game files: {exc}".encode(), "text/plain; charset=utf-8")
+                    return
                 self.reply(200, catalog, "application/json")
-            elif self.path == "/localization.json" and rows:
-                self.reply(200, localization_json, "application/json", "localization.json")
+            elif self.path == "/localization.json" and game.rows:
+                self.reply(200, game.localization_json, "application/json", "localization.json")
             else:
                 self.send_error(404)
 
         def do_POST(self):
             if self.path not in {"/export", "/apply", "/patch/state", "/patch/build", "/open-output",
-                                 "/install", "/restore", "/plan", "/quit"}:
+                                 "/install", "/install/preview", "/restore", "/plan", "/quit"}:
                 self.send_error(404)
                 return
             if self.headers.get("X-Editor-Token") != token:
@@ -619,6 +762,11 @@ def serve(source, port, localization, open_browser=False, remember=False):
                 # shutdown() waits for serve_forever, which is running this handler.
                 threading.Thread(target=self.server.shutdown).start()
                 return
+            with working:
+                self.work()
+
+        def work(self):
+            scene_path = game.scene_path
             try:
                 if self.path == "/open-output":
                     OUTPUT.parent.mkdir(parents=True, exist_ok=True)
@@ -636,8 +784,11 @@ def serve(source, port, localization, open_browser=False, remember=False):
                     size = int(self.headers.get("Content-Length", "0"))
                     if not 0 < size <= 8_000_000:
                         raise ValueError("Invalid plan size")
-                    plan = plan_outputs(database, source.parent / "manifest.dat", json.loads(self.rfile.read(size)))
+                    plan = plan_outputs(game.database, source.parent / "manifest.dat", json.loads(self.rfile.read(size)))
                     self.reply(200, json.dumps(plan).encode(), "application/json")
+                    return
+                if self.path == "/install/preview":
+                    self.reply(200, json.dumps(pending_install(source, scene_path)).encode(), "application/json")
                     return
                 if self.path in {"/install", "/restore"}:
                     action = install_outputs if self.path == "/install" else restore_originals
@@ -681,7 +832,7 @@ def serve(source, port, localization, open_browser=False, remember=False):
                     package.writestr(filename, content)
             self.reply(200, archive.getvalue(), "application/zip", "chaos-gate-mod.zip")
 
-    with HTTPServer(("127.0.0.1", port), Handler) as server:
+    with ThreadingHTTPServer(("127.0.0.1", port), Handler) as server:
         if remember:
             write_atomic(PORT_FILE, str(server.server_port).encode())
         show_url(server.server_port, open_browser)

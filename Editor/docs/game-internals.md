@@ -121,7 +121,32 @@ Every MonoBehaviour starts with `m_GameObject` (PPtr, 12 bytes), `m_Enabled` (4)
 2. Its path in the `data_assets` row of `manifest.dat`.
 3. In **both** scene copies: a cloned button subtree (perk ID string replaced, all internal PPtrs remapped), parented under a branch group at a free position. The button also needs an entry in that group's `perkEntries` and a place in the tree's `perkDisplays`.
 
-The editor's **Tree layout** panel does steps 2 and 3 for you. Still not tested: spending a point to unlock an added perk, keeping it after saving and reloading, and how perk unlock levels are decided (`ClassPerksData.GetPerksForClassAtLevel` exists in code).
+The editor's **Tree layout** panel does steps 2 and 3 for you. Still not tested: spending a point to unlock an added perk, keeping it after saving and reloading, and whether the screens cope with more points than usual. Perk rules are under **Levels and perk points** below.
+
+## Levels and perk points
+
+*Verified in files* (code read from `GameAssembly.dll`, not observed in-game).
+
+- **Level cap.** The game loads `KnightLevels/<Class>_<level + 1>`, and a character is at the maximum when that asset doesn't exist. *Inferred:* adding the asset and its manifest entry raises the cap. The editor's **Levels** view does both. New recruits are generated at level 9 at most, because `KnightSeriesGenerator.MakeKnightAtRank` rejects anything higher.
+- **How far the cap can go.** *Read in the code, not tested in-game.* No limit was found for knights or Dreadnoughts. The XP methods step through levels until an asset is missing, the level texts seen are plain numbers, and health is drawn as a proportion of the maximum. Level checks in deeds, events and salvage are minimums or "above 8" tests, so high levels pass them. Nothing found creates a recruit from the player's own level. Reward knights roll levels 2 to 7. The game's own files hold `GarranCrowe_20` and `KaldorDraigo_66`. The editor stops at 20. With 2 points per level, level 18 pays for all 36 perks. The knight XP pattern gives 2150 at level 10, 3200 at 12, 5150 at 15, 7550 at 18 and 9400 at 20.
+- **Assassins stop at level 9.** `AssassinAbilitiesUI` in `level5` has a list of exactly 9 `AssassinLevelPerkConfig` entries and looks up entry `level − 1`, so level 10 would be out of range.
+- **Perk points.** Every character earns 2 points per level, set in code. `TroopState.GetNumAbilityPointsToGain` (VA `0x180e3de30`) adds them up. The method that returns 2 (VA `0x180540990`) is shared by 84 methods, so it must not be patched. Only the assassin screen asks for the display version of the count.
+- **Buying a perk.** The perk's `ownerClass` must match and any one prerequisite must be owned. A perk with no prerequisites can always be bought and doesn't count as a spent point. There is no level requirement: `GetPerksForClassAtLevel` ignores its level argument.
+- **Finding perks.** The game loads the whole `ClassPerks` folder and filters by `ownerClass`.
+
+## Armour
+
+Worked out from the code, the game's help text and the data. Not tested in-game.
+
+- Each point stops 1 damage before health is lost. No percentage, no cap.
+- Armour lost to ordinary hits returns at the start of the unit's turn. Armour Break lowers it for the rest of the battle. Armour Pierce skips it.
+- Values: `armour` on `Enemies` and `KnightLevels`; `ARMOUR=n` in `statModifiersStr` on abilities, status effects and upgrades. Armour items have no number of their own: their slots point at `WeaponBonuses` entries such as `armour_1`.
+- Armour Break is the first number of an `ArmourBreak` instant effect. Armour Pierce is `ignoreArmour` on a weapon, ability or upgrade, or `IGNORE_ARMOUR=1` / `RANGED_IGNORE_ARMOUR=1`.
+- `ArmourManager.TakeDamage` is inside the copy protection, so changing the rule itself is not a simple patch. Changing values is safe.
+
+## Constants asset
+
+*Verified in files.* Only 17 of the 89 values in `Constants` have any effect. Cover percentages, starting currencies and recruit cost are among the 72 that do nothing.
 
 ## Localisation keys
 
@@ -193,13 +218,27 @@ The bar is a single centred row, and the game never creates buttons. *Inferred:*
 
 *Verified in files.* The method `KnightState.HandleEquipmentStealing` (token `0x0600b66b`) sits at file offset `0xfdbac0` in `GameAssembly.dll`, and patching it to return immediately allows shared special equipment. The equipment-transfer prompt branch is at `0x56b798`. `editor.py` checks the DLL hash before patching. *Confirmed in-game:* with the patch, the other knight keeps the item. The prompt bypass is untested.
 
+*Verified in files, and the machine code was run on its own outside the game. Not tested in-game.* **Perk points per level** replaces the 47 bytes at VA `0x180e3dec0` (file `0xe3ccc0`) inside `TroopState.GetNumAbilityPointsToGain`, which no other method shares. The original asks a virtual method for the points of each level. The new code compares the class's display method (vtable `0x388`) with `TroopState.get_AbilityPointsToDisplayPerLevel` (VA `0x180e3feb0`), which only assassins override. Knights and Dreadnoughts get the new number, and assassins keep 2, or 1 for display. Assassins must be left alone because `AssassinAbilitiesUI.get_PerksLevel` works out the level by subtracting each level's points from the number of owned perks.
+
 Useful code addresses (virtual address / file offset): `UnitAbilityTree.Initialize` 0x180556420 / 0x555220; `UnitAbilitiesUI.DisplayPerkQuadrant` 0x180552f10 / 0x551d10; `ClassPerksData.GetPerksForClass` 0x180b46740 / 0xb45540; `ClassPerksData.GetPerksForClassAtLevel` 0x180b465e0 / 0xb453e0.
 
 ## Save files
 
-*Inferred* from the earlier `translate.pl`. A `.gksave` file starts with a plain JSON header line (version, timestamp, location, difficulty), followed by CRLF. The body is JSON with each byte's nibbles swapped. A `0xC3` marker byte adds 4 to the next decoded byte, and a `0xC2` marker clears it. Saves store a typed record tree (`typeName` such as `GreyKnights.PlayerState`).
+*Verified in files* by decoding a real save. A `.gksave` file has three lines: a plain JSON header (version, timestamp, location, difficulty and more), the campaign state, and the battle state, which is empty outside a battle. Lines 2 and 3 are JSON whose UTF-16 bytes have their two halves swapped, written out as UTF-8. To decode one, read the line as UTF-8, encode it as UTF-16 LE, swap the halves of each byte, and decode it as UTF-16 LE. The `0xC3` and `0xC2` bytes that `translate.pl` treats as markers are UTF-8 lead bytes. Saves store a typed record tree (`typeName` such as `GreyKnights.PlayerState`).
 
 ## Tooling notes
 
+- Decimal fields are 32-bit floats. A value such as 0.1 reads back as 0.10000000149, so round to 32 bits before comparing.
 - UnityPy's `ObjectReader.get_raw_data()` and `read_typetree()` return the original file contents even after `set_raw_data()` or `save_typetree()`. Read edited objects from `obj.data` or your own cache.
 - Each scene button is identified by its perk ID string, so clone IDs must use only letters, digits and underscores, and match `m_Name`.
+
+## Settings outside the bundles
+
+*Verified in files, not tested in-game.*
+
+- **`resources.assets` holds settings too.** Mission rules (`MissionConfig`), seed counts, Warp Surge lists and starting states are there, without type descriptions.
+- **It also holds unused copies of 967 bundle assets.** Editing a copy does nothing if the game loads that asset from a bundle.
+- **Enemy AI is in the `units` bundles**, as `AIBrain` and `BrainWeights` assets with plain number weights.
+- **Icons are found by name.** Talents, augmetics, weapons, armour, wargear and status effects load `UI/IconSets/...` plus their ID, so a new ID needs a picture with that name. Abilities hold a direct link instead.
+- **Skill tree buttons are placed by hand.** Each holds its perk ID. Talents and augmetics are lists that grow by themselves.
+- **The turn limits in `MissionConfig` belong to the speed Glorious Deed.** They don't end the mission.

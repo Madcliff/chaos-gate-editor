@@ -1,6 +1,6 @@
 # Chaos Gate Asset Editor
 
-Edit classes, skill trees, abilities, upgrades, and weapons for Warhammer 40,000: Chaos Gate – Daemonhunters, and add new perks to the knight skill trees. The editor runs locally in your browser and reads game data and English localization from your installation. See [docs/game-internals.md](docs/game-internals.md) for how the game stores this data.
+Edit classes, skill trees, abilities, upgrades, weapons, levels, and game constants for Warhammer 40,000: Chaos Gate – Daemonhunters, and add new perks to the knight skill trees. The editor runs locally in your browser and reads game data and English localization from your installation. See [docs/game-internals.md](docs/game-internals.md) for how the game stores this data.
 
 ## Quick start
 
@@ -29,7 +29,7 @@ Linux folder selection uses Zenity or KDialog when available. A typed path works
 
 ## Edit a perk or ability
 
-1. Choose **Skill trees** and pick a class. Select a perk to see its prerequisites, granted abilities, and upgrades.
+1. Choose **Skill trees** and pick a class. Select a perk to see its prerequisites, granted abilities, and upgrades. A perk with several prerequisites needs only one of them. A perk with none costs no perk point.
 2. Use the dropdowns to make changes. Perk prerequisites come from the owner class. Related fields display localized names where available.
 3. Choose **Stage edit** to edit the selected perk. To make a new perk, enter a unique ID such as `MyMod_TechMarine_ExtraPerk`, then choose **Stage clone**.
 4. To edit an ability, choose the corresponding ability or upgrade view. Change its fields and stage the edit or clone. To grant a staged clone, select it in the perk's ability or upgrade list.
@@ -59,9 +59,21 @@ Tick **Compact skill trees** in **Tree layout** to make room for more perks. Eve
 
 ### Install and undo
 
-Close the game, then choose **Install to game**. It copies each saved file (`data_assets`, `manifest.dat`, `level5`, and any patched `GameAssembly.dll` or `resources.assets`) into the game. The first time each file is installed, its current version is kept in `Editor/backups/`. To undo, close the game and choose **Paths → Restore originals**. Restart the editor after installing or restoring so it reads the installed files.
+Close the game, then choose **Install to game**. It copies each saved file (`data_assets`, `manifest.dat`, `level5`, and any patched `GameAssembly.dll` or `resources.assets`) into the game. The first time each file is installed, its current version is kept in `Editor/backups/`. To undo, close the game and choose **Paths → Restore originals**. **Install to game** lists the files it will copy and when each was saved, so check for old ones first. Reload the page after installing or restoring so it reads the installed files.
 
 To install by hand instead, back up and replace `ChaosGate_Data/StreamingAssets/bundles/data_assets`, `ChaosGate_Data/StreamingAssets/bundles/manifest.dat`, and `ChaosGate_Data/level5` with the files from `Editor/out/`. Steam's **Verify integrity of game files** also restores the originals, along with any patched DLL.
+
+## Raise the level cap
+
+Choose **Levels**, set **Highest level** to a number from 10 to 20, then press the **Stage** button under it. This adds every missing level up to that number for the nine knight classes and the Dreadnought, continuing each class's XP, health and resilience pattern. Select a new level to change its numbers, then save and install as usual.
+
+Level 9 needs 1,700 XP. Following the game's pattern, a knight needs 2,150 for level 10, 3,200 for level 12, 5,150 for level 15 and 9,400 for level 20, so lower the XP values if you want to reach the top in one campaign. At 2 perk points per level, level 18 pays for a whole 36-perk tree. Later levels only add health and resilience. Recruits and reward knights still arrive at level 9 or lower.
+
+Assassins stay at level 9, because their skill screen has exactly nine level slots. Higher levels haven't been tested in-game yet, so use a spare campaign save. Once a knight reaches level 10, keep the new levels installed for that save.
+
+## Constants
+
+**Constants** lists the game's `Constants` table. The 17 values the game's code reads come first. The other 72 are folded away under **72 settings that do nothing**, because changing them has no effect.
 
 ## Game code patches
 
@@ -70,6 +82,7 @@ To install by hand instead, back up and replace `ChaosGate_Data/StreamingAssets/
 - **Shared special equipment.** Multiple knights can equip the same special weapon or armour. *Confirmed in-game.*
 - **Skip the equipment transfer prompt.** Assigns the item without the confirmation. Needs shared equipment. Not yet confirmed in-game.
 - **Two-row combat ability bar.** The battle bar has room for 14 ability buttons. This patch adds 14 more buttons to both battle HUDs in `resources.assets`, and changes the layout code so buttons after the 14th wrap into a centred row above. Units with 14 or fewer abilities look the same as before. Not yet confirmed in-game.
+- **Perk points per level.** Set how many points each level gives, from 1 to 10. The game gives 2. It applies to knights and Dreadnoughts, and counts the levels they already have. A normal tree has 36 perks to buy, so 4 points fill it by level 9. Assassins keep their own numbers, because their screen works out the level from the perks they own. Not yet confirmed in-game.
 
 1. Open **Patches**, tick the patches you want, and click **Build patched files**. The editor checks for Steam build `0706ef9` and writes `Editor/out/GameAssembly.dll`, plus `Editor/out/resources.assets` (about 470 MB) for the two-row bar.
 2. Close the game and choose **Install to game**. The first install keeps a backup of each original in `Editor/backups/`.
