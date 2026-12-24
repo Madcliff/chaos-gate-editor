@@ -40,7 +40,8 @@ label { display: block; margin: 8px 0; }
 summary { cursor: pointer; margin: 10px 0; }
 #patches { margin-bottom: 18px; }
 #pathsPanel code { overflow-wrap: anywhere; }
-#layout { margin-top: 16px; }
+#layout, #levels { margin-top: 16px; }
+.dead { opacity: .7; }
 #layout h2 small { color: #b8c0d1; font-weight: 400; font-size: 13px; }
 #grid { display: grid; grid-template-columns: repeat(7, minmax(0, 1fr)); gap: 6px; max-width: 980px; }
 .cell { min-height: 58px; border-radius: 6px; padding: 6px; font-size: 12px; overflow-wrap: anywhere; text-align: center; }
@@ -92,6 +93,9 @@ summary { cursor: pointer; margin: 10px 0; }
     <p><label><input type="checkbox" id="patchTwoRowBar"> Two-row combat ability bar</label><br>
       <small>Up to 28 ability buttons in battle. After 14, buttons wrap into a centred second row above.
       Also writes a larger <code>resources.assets</code> (about 470 MB).</small></p>
+    <p><label>Perk points per level <input type="number" id="perkPoints" min="1" max="10" step="1" value="2" required style="width: 5em"></label><br>
+      <small>The game gives 2. Applies to knights and Dreadnoughts, including the levels they already have. Assassins keep their own numbers.
+      Not yet confirmed in-game.</small></p>
     <button type="button" id="patchBuild" disabled>Build patched files</button>
     <p id="patchStatus" role="status">Patched files go to the output folder. Use <b>Install to game</b> to copy them in.</p>
   </section>
@@ -105,10 +109,20 @@ summary { cursor: pointer; margin: 10px 0; }
     <option value="AutoAbilityData">Automatic abilities</option>
     <option value="AbilityUpgradeData">Ability upgrades</option>
     <option value="WeaponData">Weapons</option>
+    <option value="KnightData">Levels</option>
+    <option value="ConstantsTable">Constants</option>
   </select>
   <select id="owner" aria-label="Class"></select>
   <input id="search" type="search" placeholder="Filter by name" aria-label="Filter by name">
 </div>
+<section id="levels" hidden aria-labelledby="levelsTitle">
+  <h2 id="levelsTitle">Level cap</h2>
+  <p>A class can level up for as long as its next level exists here. Knights and Dreadnoughts can go past level 9.
+  Assassins can't, because their skill screen has nine level slots. Not yet confirmed in-game, so test on a spare campaign save.</p>
+  <label>Highest level <input id="topLevel" type="number" min="10" max="20" step="1" value="10"></label>
+  <button type="button" id="addLevel"></button>
+  <small>10 to 20. At the normal 2 perk points per level, level 18 pays for a whole 36-perk tree, so later levels only add health and resilience.</small>
+</section>
 <section id="layout" hidden aria-labelledby="layoutTitle">
   <h2 id="layoutTitle">Tree layout <small id="layoutNote"></small></h2>
   <p id="compactRow">
@@ -363,24 +377,78 @@ byId('placeStage').onclick = () => {
   showLayout();
   feedback('Staged a button for ' + perk + '. Save to build the tree layout.');
 };
+function missingLevels(target) {
+  const ladders = new Map();
+  for (const [id, record] of availableAssets()) {
+    const {Class: owner, level} = record.data;
+    if (record.kind !== 'KnightData' || !level) continue;
+    const className = referenceNames[owner.m_PathID];
+    if (!className || className.endsWith('Assassin') || name(record) !== className + '_' + level) continue;
+    if (!ladders.has(className)) ladders.set(className, new Map());
+    ladders.get(className).set(level, {id, data: record.data});
+  }
+  const missing = [];
+  for (const [className, ladder] of ladders) {
+    let top = 0;
+    while (ladder.has(top + 1)) top++;
+    if (top < 9) continue; // story characters have a single fixed level
+    const id = ladder.get(top).id;
+    const source = changes.get(id)?.source || id;
+    for (; top < target; top++) {
+      const [last, prior, earlier] = [top, top - 1, top - 2].map(level => ladder.get(level).data);
+      // Carry on each class's own pattern: XP steps grow by 50, and resilience rises every second level.
+      const data = structuredClone(last);
+      data.level = top + 1;
+      data.m_Name = className + '_' + data.level;
+      data.xp = last.xp + (last.xp - prior.xp) + 50;
+      data.maxHealth = last.maxHealth + (prior.maxHealth - earlier.maxHealth);
+      data.maxResilience = last.maxResilience + (prior.maxResilience - earlier.maxResilience);
+      ladder.set(data.level, {data});
+      missing.push({source, data, clone: true});
+    }
+  }
+  return missing;
+}
+function showLevels() {
+  byId('levels').hidden = kind.value !== 'KnightData';
+  if (byId('levels').hidden) return;
+  const valid = byId('topLevel').value !== '' && byId('topLevel').checkValidity();
+  const missing = valid ? missingLevels(Number(byId('topLevel').value)) : [];
+  const numbers = missing.map(change => change.data.level);
+  const [low, high] = [Math.min(...numbers), Math.max(...numbers)];
+  const classes = new Set(missing.map(change => change.data.Class.m_PathID)).size;
+  byId('addLevel').textContent = !valid ? 'Choose a level from 10 to 20'
+    : !missing.length ? 'Every class already reaches level ' + byId('topLevel').value
+    : 'Stage ' + (low === high ? 'level ' + low : 'levels ' + low + ' to ' + high) + ' for ' + classes + ' classes';
+  byId('addLevel').disabled = !missing.length;
+}
+byId('topLevel').oninput = showLevels;
+byId('addLevel').onclick = () => {
+  const missing = missingLevels(Number(byId('topLevel').value));
+  for (const change of missing) changes.set('clone:' + crypto.randomUUID(), change);
+  showAssets();
+  feedback('Staged ' + missing.length + ' new levels, up to level ' + byId('topLevel').value + '. Select one to change its XP, health or resilience.');
+};
 function showAssets() {
   owner.hidden = kind.value !== 'ClassPerksData';
   showLayout();
+  showLevels();
   assets.replaceChildren();
   const ids = [...new Set([...Object.keys(records), ...changes.keys()])]
     .filter(id => {
       const record = current(id);
       return record.kind === kind.value && (owner.hidden || ownerId(record) === owner.value);
     })
-    .sort((a, b) => name(current(a)).localeCompare(name(current(b))));
+    .sort((a, b) => name(current(a)).localeCompare(name(current(b)), undefined, {numeric: true}));
   const tree = new Map(ids.map(id => [current(id).data.id, current(id).data]));
   const depths = new Map();
+  // The game needs any one prerequisite, so the shortest route sets the depth.
   function depth(key, visiting = new Set()) {
     if (depths.has(key)) return depths.get(key);
     if (visiting.has(key) || !tree.has(key)) return 0;
     visiting.add(key);
     const parents = keys(tree.get(key), 'prerequisites').filter(parent => tree.has(parent));
-    const result = parents.length ? 1 + Math.max(...parents.map(parent => depth(parent, visiting))) : 0;
+    const result = parents.length ? 1 + Math.min(...parents.map(parent => depth(parent, visiting))) : 0;
     visiting.delete(key);
     depths.set(key, result);
     return result;
@@ -411,7 +479,7 @@ function showAssets() {
       const prerequisites = keys(data, 'prerequisites');
       if (prerequisites.length) {
         const detail = document.createElement('small');
-        detail.textContent = 'Requires ' + prerequisites.join(', ');
+        detail.textContent = 'Requires ' + prerequisites.join(' or ');
         button.append(detail);
       }
       button.onclick = () => {
@@ -441,7 +509,7 @@ function select(id) {
   baseline = fields.value = JSON.stringify(record.data, null, 2);
   fields.disabled = stage.disabled = false;
   discard.disabled = !changes.has(id);
-  clone.disabled = record.kind === 'ClassData' || !records[id];
+  clone.disabled = ['ClassData', 'ConstantsTable'].includes(record.kind) || !records[id];
   jsonPanel.hidden = false;
   showFields();
   showAssets();
@@ -458,6 +526,14 @@ const fixedChoices = new Set([
   'parameterParser', 'aiAbilityClass', 'moveConfigurationName', 'barksID', 'vfxPrefix', 'modelOverride',
 ]);
 const samples = new Map();
+// The only Constants the game's code reads. See Constants in docs/game-internals.md.
+const liveConstants = new Set([
+  'AI_ACTIVATION_DELAY', 'CYCLE_AI_DELAY', 'DREADNOUGHT_PURCHASE_PILOT_COST', 'DREADNOUGHT_REPAIR_COST_CRITICAL',
+  'DREADNOUGHT_REPAIR_COST_DAMAGED', 'DREADNOUGHT_REPAIR_COST_LIGHT', 'DREADNOUGHT_REPAIR_DURATION',
+  'END_MISSION_POPUP_DELAY', 'KNIGHT_RETRAIN_COST', 'KNIGHT_RETRAIN_TIME', 'WARP_SURGE_CORRUPTION_LEVEL_0',
+  'WARP_SURGE_CORRUPTION_LEVEL_1', 'WARP_SURGE_CORRUPTION_LEVEL_2', 'WARP_SURGE_CORRUPTION_LEVEL_3',
+  'WARP_SURGE_CORRUPTION_LEVEL_4', 'WARP_SURGE_CORRUPTION_LEVEL_5', 'WARP_SURGE_PROGNOSTICAR_REDUCTION',
+]);
 const fieldLabel = key => categories[key] || key.replace(/([a-z0-9])([A-Z])/g, '$1 $2').replaceAll('_', ' ');
 const effectGroup = key => /instantEffects$/i.test(key) ? 'instantEffects'
   : /statusEffects$/i.test(key) ? 'statusEffects' : key;
@@ -586,8 +662,27 @@ function showFields() {
     button.onclick = run;
     parent.append(button);
   }
+  function renderConstants(parent, constants) {
+    const dead = constants.filter(constant => !liveConstants.has(constant.id));
+    const deadBox = document.createElement('details');
+    deadBox.className = 'dead';
+    const summary = document.createElement('summary');
+    summary.textContent = dead.length + ' settings that do nothing';
+    const note = document.createElement('p');
+    note.textContent = "The game's code never uses these, so changing them has no effect.";
+    deadBox.append(summary, note);
+    constants.forEach((constant, index) => {
+      const live = liveConstants.has(constant.id);
+      const box = group(live ? parent : deadBox, constant.id + (live ? '' : ' (does nothing)'));
+      const filled = Object.keys(constant).filter(field => field !== 'id' && constant[field] && constant[field].length !== 0);
+      const shown = filled.length ? filled : Object.keys(constant).filter(field => field !== 'id');
+      for (const field of shown) render(box, constant, field, fieldLabel(field), ['constantData', '[]', field]);
+    });
+    parent.append(deadBox);
+  }
   function render(parent, target, key, caption, path) {
     const value = target[key];
+    if (target === data && key === 'constantData' && Array.isArray(value)) return renderConstants(parent, value);
     if (Array.isArray(value)) {
       const box = group(parent, caption);
       const entryPath = [...path, '[]'];
@@ -669,7 +764,9 @@ function stageChange(asClone) {
     if (asClone) {
       const newId = cloneName.value.trim();
       if (!/^[A-Za-z0-9_]+$/.test(newId)) throw Error('Enter a new ID using letters, digits and underscores.');
-      data.m_Name = data.id = newId;
+      data.m_Name = newId;
+      if (Object.hasOwn(data, 'id')) data.id = newId;
+      if (records[source].kind === 'KnightData') data.level = Number(/_(\d+)$/.exec(newId)?.[1] ?? data.level);
       id = 'clone:' + crypto.randomUUID();
     } else {
       const existing = current(selected).data;
@@ -679,7 +776,8 @@ function stageChange(asClone) {
     changes.set(id, {source, data, clone: asClone || !!previous?.clone});
     select(id);
     if (asClone) cloneName.value = '';
-    feedback('Staged ' + data.m_Name);
+    const free = records[source].kind === 'ClassPerksData' && !data.prerequisites.length && original.prerequisites.length;
+    feedback('Staged ' + data.m_Name + (free ? '. It has no prerequisites, so taking it costs no perk point.' : ''));
   } catch (error) { feedback(error.message); }
 }
 stage.onclick = () => stageChange(false);
@@ -687,8 +785,9 @@ clone.onclick = () => stageChange(true);
 discard.onclick = () => {
   const change = changes.get(selected);
   changes.delete(selected);
+  const placed = change.clone && placements.delete(change.data.id);
   select(change.source);
-  feedback('Staged change discarded.');
+  feedback('Staged change discarded' + (placed ? ', along with its tree button.' : '.'));
 };
 kind.onchange = owner.onchange = search.oninput = showAssets;
 async function exportChanges(saveLocally) {
@@ -730,8 +829,14 @@ async function gameFiles(path, question) {
     feedback(message);
   } catch (error) { feedback(error.message); }
 }
-byId('install').onclick = () => gameFiles('/install',
-  'Close Chaos Gate first. Copy the saved output files into the game? The first install keeps a backup of each original.');
+byId('install').onclick = async () => {
+  try {
+    const pending = await patchRequest('/install/preview');
+    if (!pending.length) { feedback('The game already matches the saved output. Save to output folder first.'); return; }
+    await gameFiles('/install', 'Close Chaos Gate first. Copy these saved files into the game?\n\n' + pending.join('\n') +
+      '\n\nThe first install keeps a backup of each original.');
+  } catch (error) { feedback(error.message); }
+};
 byId('restore').onclick = () => gameFiles('/restore',
   'Close Chaos Gate first. Restore the game files backed up by the first install?');
 byId('quit').onclick = async () => {
@@ -779,6 +884,8 @@ async function loadPatchState() {
     syncPatchBoxes();
     const installed = Object.entries(patchBoxes).filter(([f]) => state.features[f])
       .map(([, id]) => byId(id).parentElement.textContent.trim());
+    byId('perkPoints').value = state.features.perkPoints;
+    if (state.features.perkPoints !== 2) installed.push(state.features.perkPoints + ' perk points per level');
     patchStatus.textContent = 'Installed: ' + (installed.length ? installed.join(', ') : 'no patches')
       + (state.barSlots ? '. Ability bar slots: ' + state.barSlots + '.' : '.');
     patchBuild.disabled = false;
@@ -788,10 +895,12 @@ async function loadPatchState() {
 }
 patchBuild.onclick = async () => {
   const patchStatus = byId('patchStatus');
+  if (!byId('perkPoints').reportValidity()) return;
   patchBuild.disabled = true;
   patchStatus.textContent = 'Checking and patching game files…';
   try {
     const features = Object.fromEntries(Object.entries(patchBoxes).map(([f, id]) => [f, byId(id).checked]));
+    features.perkPoints = byId('perkPoints').valueAsNumber;
     patchStatus.textContent = await patchRequest('/patch/build', features);
     byId('install').disabled = false;
   } catch (error) {
